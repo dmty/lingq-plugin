@@ -102,6 +102,34 @@
     return root.querySelector(".editor-text-wrapper");
   };
 
+  // Top-right "Done" button that commits the sentence edit and exits edit mode.
+  const findDoneButton = () => {
+    const buttons = document.querySelectorAll(
+      "button, a, [role='button']"
+    );
+    for (const b of buttons) {
+      if (/^done$/i.test((b.textContent || "").trim())) return b;
+    }
+    return null;
+  };
+
+  // Is the focused element inside the SENTENCE TEXT editor (not the translation
+  // or note fields)? We only want to commit-on-Enter from the sentence itself.
+  const isInsideSentenceTextEditor = (el) => {
+    if (!el) return false;
+    const root = findSentenceEditorRoot();
+    if (!root) return false;
+    // Draft.js (body sentences) — the contenteditable inside the first wrapper.
+    const draft = root.querySelector(
+      '.public-DraftEditor-content[contenteditable="true"]'
+    );
+    if (draft && (draft === el || draft.contains(el))) return true;
+    // Plain <input> (title-style sentences).
+    const input = root.querySelector("input.editor-text-wrapper");
+    if (input && input === el) return true;
+    return false;
+  };
+
   // --- Actions --------------------------------------------------------------
 
   // Some frameworks need a real-looking event sequence rather than .click().
@@ -423,6 +451,36 @@
   document.addEventListener(
     "keydown",
     (event) => {
+      // Enter inside the sentence editor → click "Done" to commit and exit
+      // edit mode. Handled BEFORE the typing-target guard so it works while
+      // focus is inside the editor.
+      if (
+        event.key === "Enter" &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        isInEditMode() &&
+        isInsideSentenceTextEditor(event.target)
+      ) {
+        const done = findDoneButton();
+        if (done) {
+          event.preventDefault();
+          event.stopPropagation();
+          // Blur the editor first so Draft.js / the input commits its current
+          // value back to LingQ's React state. Without this step, Done sees
+          // the old (pre-edit) text and exits without saving the changes.
+          const editorEl = event.target;
+          if (editorEl && typeof editorEl.blur === "function") {
+            editorEl.blur();
+          }
+          // Give React/Draft one tick to flush the state, then click Done.
+          setTimeout(() => realClick(done), 50);
+          log("Enter in sentence editor → blur + click Done.");
+          return;
+        }
+      }
+
       if (isTypingTarget(event.target)) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
 
@@ -445,5 +503,7 @@
     true
   );
 
-  log("loaded. E = edit sentence at selected word. Shift+D / Shift+S = diagnostics.");
+  log(
+    "loaded. E = edit sentence at selected word. Enter (in sentence editor) = Done. Shift+D / Shift+S = diagnostics."
+  );
 })();
