@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "LingQ Edit-Sentence Shortcut",
+  "version": "0.1.0",
+  "description": "Press E on a LingQ lesson to enter sentence-edit mode with the caret in front of the selected word.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.lingq.com/*/learn/*/web/reader/*",
+        "https://www.lingq.com/*/reader/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

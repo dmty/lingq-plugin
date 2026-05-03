@@ -1,0 +1,449 @@
+// LingQ Edit-Sentence Shortcut
+// Press E (when not typing) on a LingQ reader page:
+//   1. Note the currently selected word (span.sentence-item.is-selected).
+//   2. If not already in Sentence View, click the "Sentence View" toggle.
+//   3. Click the "Edit Sentence" item in the lesson kebab dropdown
+//      (a.dropdown-item whose text is "Edit Sentence").
+//   4. Wait for .sentence-text.is-editing → .sentence-editor → .editor-text-wrapper
+//      to appear, focus the rich-text editor inside, and place the caret in
+//      the text node immediately in front of the selected word.
+//
+// Diagnostics:
+//   Shift+D : print general diagnostics about words / triggers / editor.
+//   Shift+S : print info about whatever editor is currently open.
+
+(() => {
+  "use strict";
+
+  const LOG_PREFIX = "[lingq-edit-shortcut]";
+  const log = (...args) => console.log(LOG_PREFIX, ...args);
+  const warn = (...args) => console.warn(LOG_PREFIX, ...args);
+
+  // --- Helpers --------------------------------------------------------------
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const isTypingTarget = (el) => {
+    if (!el) return false;
+    const tag = el.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (el.isContentEditable) return true;
+    return false;
+  };
+
+  const waitFor = (predicate, { timeout = 2000, interval = 30 } = {}) =>
+    new Promise((resolve, reject) => {
+      const start = Date.now();
+      const tick = () => {
+        let result;
+        try {
+          result = predicate();
+        } catch (e) {}
+        if (result) return resolve(result);
+        if (Date.now() - start > timeout)
+          return reject(new Error("waitFor timeout"));
+        setTimeout(tick, interval);
+      };
+      tick();
+    });
+
+  const summarize = (el) => {
+    if (!el) return "(null)";
+    const text = (el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 80);
+    const cls = ((el.className && el.className.baseVal) || el.className || "")
+      .toString()
+      .slice(0, 160);
+    return `<${el.tagName.toLowerCase()}> text="${text}" cls="${cls}"`;
+  };
+
+  // --- Locators -------------------------------------------------------------
+
+  const findSelectedWord = () => {
+    // Only look inside the reader so toolbar / title / dropdown items can't
+    // win the lookup just because they happen to have .is-selected.
+    const reader =
+      document.querySelector(".reader-component") ||
+      document.querySelector(".sentence-text") ||
+      document.body;
+    return (
+      reader.querySelector("span.sentence-item.lingq-word.is-selected") ||
+      reader.querySelector("span.sentence-item.is-selected") ||
+      reader.querySelector(".sentence-item.is-selected")
+    );
+  };
+
+  const findSentenceViewButton = () =>
+    Array.from(document.querySelectorAll("button")).find((b) =>
+      /Sentence\s*View/i.test(b.textContent || "")
+    );
+
+  const isInSentenceMode = () =>
+    !!document.querySelector(".is-sentence-mode") ||
+    !!document.querySelector('[class*="is-sentence-mode"]');
+
+  const findEditSentenceLink = () =>
+    Array.from(document.querySelectorAll("a.dropdown-item")).find((a) =>
+      /^edit\s*sentence$/i.test((a.textContent || "").trim())
+    );
+
+  const isInEditMode = () =>
+    !!document.querySelector(".sentence-text.is-editing") ||
+    !!document.querySelector(".is-edit-mode");
+
+  const findSentenceEditorRoot = () =>
+    document.querySelector(".sentence-text.is-editing .sentence-editor") ||
+    document.querySelector(".sentence-editor");
+
+  // The wrapper that contains the sentence text inside the editor — the
+  // FIRST .editor-text-wrapper (subsequent ones hold translation / note).
+  const findEditorTextWrapper = () => {
+    const root = findSentenceEditorRoot();
+    if (!root) return null;
+    return root.querySelector(".editor-text-wrapper");
+  };
+
+  // --- Actions --------------------------------------------------------------
+
+  // Some frameworks need a real-looking event sequence rather than .click().
+  const realClick = (el) => {
+    if (!el) return;
+    const fire = (type) =>
+      el.dispatchEvent(
+        new MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0
+        })
+      );
+    fire("pointerdown");
+    fire("mousedown");
+    fire("pointerup");
+    fire("mouseup");
+    el.click();
+  };
+
+  // Walk text nodes inside `root`, return the {node, offset} representing the
+  // global character index `target` (skipping element boundaries).
+  const findTextPositionByCharIndex = (root, target) => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let consumed = 0;
+    let node = walker.nextNode();
+    let lastNode = null;
+    while (node) {
+      lastNode = node;
+      if (consumed + node.length >= target) {
+        return { node, offset: target - consumed };
+      }
+      consumed += node.length;
+      node = walker.nextNode();
+    }
+    if (lastNode) return { node: lastNode, offset: lastNode.length };
+    return null;
+  };
+
+  // Find the index where `wordText` starts within the editor's text content,
+  // preferring the occurrence whose immediate left context best matches the
+  // original sentence (so e.g. "の" doesn't land on the wrong occurrence).
+  const findCaretCharIndex = (editorText, wordText, sentenceText) => {
+    if (!editorText || !wordText) return 0;
+    if (!sentenceText) {
+      const i = editorText.indexOf(wordText);
+      return i < 0 ? 0 : i;
+    }
+    const sentenceIdx = sentenceText.indexOf(wordText);
+    const leftCtx =
+      sentenceIdx >= 0
+        ? sentenceText.slice(Math.max(0, sentenceIdx - 8), sentenceIdx)
+        : "";
+    let best = -1;
+    let bestScore = -1;
+    let from = 0;
+    while (true) {
+      const idx = editorText.indexOf(wordText, from);
+      if (idx < 0) break;
+      const candidateLeft = editorText.slice(Math.max(0, idx - 8), idx);
+      let score = 0;
+      const minLen = Math.min(candidateLeft.length, leftCtx.length);
+      for (let k = 1; k <= minLen; k++) {
+        if (candidateLeft.slice(-k) === leftCtx.slice(-k)) score = k;
+        else break;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = idx;
+      }
+      from = idx + Math.max(1, wordText.length);
+    }
+    return best < 0 ? 0 : best;
+  };
+
+  // LingQ uses two different editors depending on sentence length:
+  //   - Short / title sentences: <input class="input ... editor-text-wrapper">
+  //     (use setSelectionRange).
+  //   - Body sentences: a Draft.js editor — <div class="public-DraftEditor-content"
+  //     contenteditable="true"> (use Selection / Range).
+  // Both lazy-mount on click — that's why we click the wrapper first.
+  const placeCaretInSentenceEditor = async (wrapper, wordText, sentenceText) => {
+    // Click the visible wrapper to trigger LingQ to mount its editor (Draft.js
+    // for body sentences, <input> for title-style sentences).
+    if (wrapper) {
+      realClick(wrapper);
+      await sleep(60);
+    }
+
+    // --- Path A: Draft.js / contenteditable (preferred for body sentences) --
+    const findCe = () =>
+      document.querySelector(
+        '.sentence-text.is-editing .public-DraftEditor-content[contenteditable="true"]'
+      ) ||
+      document.querySelector(
+        '.sentence-editor .public-DraftEditor-content[contenteditable="true"]'
+      ) ||
+      document.querySelector(
+        '.public-DraftEditor-content[contenteditable="true"]'
+      ) ||
+      (wrapper && wrapper.querySelector('[contenteditable="true"]'));
+
+    let ce = findCe();
+    if (!ce) {
+      // Draft.js usually mounts within ~200ms of the click.
+      try {
+        ce = await waitFor(findCe, { timeout: 1500, interval: 30 });
+      } catch (e) {
+        ce = null;
+      }
+    }
+
+    if (ce) {
+      // Focus directly — clicking the outer wrapper can shift focus elsewhere.
+      try {
+        ce.scrollIntoView({ block: "center", behavior: "instant" });
+      } catch (e) {
+        try { ce.scrollIntoView(); } catch (_) {}
+      }
+      ce.focus();
+      // Use textContent (not innerText) for both the search and the walk so
+      // their indices line up. innerText injects synthetic whitespace between
+      // Draft's word spans which throws off offsets when we then walk text
+      // nodes (which contain the raw text only).
+      const text = ce.textContent || "";
+      const cleanWord = (wordText || "").trim();
+      const cleanSentence = (sentenceText || "").replace(/\s+/g, " ").trim();
+      let idx = findCaretCharIndex(text, cleanWord, cleanSentence);
+      if (idx === 0 && !text.startsWith(cleanWord)) {
+        // findCaretCharIndex returns 0 both when the word IS at the start AND
+        // when it can't find the word at all. Distinguish & try a fallback.
+        // Strip whitespace from both sides and remap.
+        const stripped = text.replace(/\s+/g, "");
+        const sIdx = stripped.indexOf(cleanWord.replace(/\s+/g, ""));
+        if (sIdx >= 0) {
+          // Walk text rebuilding char positions, find where stripped index sIdx maps to original.
+          let strippedConsumed = 0;
+          for (let i = 0; i < text.length; i++) {
+            if (!/\s/.test(text[i])) {
+              if (strippedConsumed === sIdx) { idx = i; break; }
+              strippedConsumed++;
+            }
+          }
+        }
+      }
+      const pos = findTextPositionByCharIndex(ce, idx);
+      if (!pos) {
+        warn(
+          `Could not find text node for idx=${idx} — leaving editor focused.`
+        );
+        return true;
+      }
+      try {
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.setStart(pos.node, pos.offset);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+        log(
+          `Caret -> Draft editor idx=${idx} (before "${cleanWord}") in "${text.slice(0, 40)}…"`
+        );
+        return true;
+      } catch (e) {
+        warn("Draft caret placement failed; editor still focused:", e);
+        return true;
+      }
+    }
+
+    // --- Path B: <input>/<textarea> (used for short / title sentences) ------
+    // The wrapper was already clicked above, so the input should be mounted by
+    // now. Scope strictly to elements that carry `editor-text-wrapper` so we
+    // don't grab the audio Start Time / End Time inputs by accident.
+    const input =
+      document.querySelector("input.editor-text-wrapper") ||
+      document.querySelector("textarea.editor-text-wrapper");
+    if (input) {
+      const text = input.value || "";
+      const idx = findCaretCharIndex(text, wordText, sentenceText);
+      try {
+        input.scrollIntoView({ block: "center", behavior: "instant" });
+      } catch (e) {}
+      try {
+        input.focus();
+        input.setSelectionRange(idx, idx);
+        log(
+          `Caret -> <input> idx=${idx} (before "${wordText}") value="${text.slice(0, 40)}…"`
+        );
+        return true;
+      } catch (e) {
+        warn("setSelectionRange failed:", e);
+        return false;
+      }
+    }
+
+    warn("No sentence editor found (neither contenteditable nor input).");
+    return false;
+  };
+
+  // --- Main flow ------------------------------------------------------------
+
+  const enterEditModeForSelectedWord = async () => {
+    const wordEl = findSelectedWord();
+    if (!wordEl) {
+      log(
+        "No selected word in the reader. Click a word first. (Shift+D for diagnostics.)"
+      );
+      return;
+    }
+    const wordText = wordEl.textContent.trim();
+    // Capture sentence text BEFORE we leave the reader DOM (the words get
+    // re-rendered when we enter edit mode).
+    const sentenceContainer =
+      wordEl.closest(".sentence") ||
+      wordEl.closest(".sentence-text") ||
+      wordEl.closest("[class*='sentence']");
+    const sentenceText = sentenceContainer
+      ? sentenceContainer.textContent.replace(/\s+/g, " ").trim()
+      : null;
+    log(
+      `Selected word: "${wordText}" (id=${wordEl.id || "?"}). Triggering edit flow…`
+    );
+
+    // Step 1: Sentence View if needed.
+    if (!isInSentenceMode()) {
+      const sv = findSentenceViewButton();
+      if (!sv) {
+        warn("Could not find Sentence View toggle. (Shift+D to inspect.)");
+        return;
+      }
+      realClick(sv);
+      try {
+        await waitFor(isInSentenceMode, { timeout: 2000 });
+      } catch (e) {
+        warn("Sentence View did not engage within 2s.");
+        return;
+      }
+    }
+
+    // Step 2: Click the Edit Sentence dropdown item.
+    let editLink;
+    try {
+      editLink = await waitFor(findEditSentenceLink, { timeout: 1500 });
+    } catch (e) {
+      warn(
+        "'Edit Sentence' menu item not in DOM yet. Try opening it manually once."
+      );
+      return;
+    }
+    realClick(editLink);
+
+    // Step 3: Wait for the editor to mount, then place the caret.
+    let wrapper;
+    try {
+      wrapper = await waitFor(findEditorTextWrapper, { timeout: 2000 });
+    } catch (e) {
+      warn("Sentence editor did not appear within 2s. Shift+S to inspect.");
+      return;
+    }
+    await placeCaretInSentenceEditor(wrapper, wordText, sentenceText);
+  };
+
+  // --- Diagnostics ----------------------------------------------------------
+
+  const dumpDiagnostics = () => {
+    log("--- diagnostics ---");
+    log("URL:", location.href);
+    log("isSentenceMode:", isInSentenceMode(), "isEditMode:", isInEditMode());
+
+    const word = findSelectedWord();
+    log("Selected word:", word ? summarize(word) : "(none)");
+
+    const sv = findSentenceViewButton();
+    log("Sentence View button:", sv ? summarize(sv) : "(none)");
+
+    const edit = findEditSentenceLink();
+    log("Edit Sentence link:", edit ? summarize(edit) : "(none)");
+
+    const wrapper = findEditorTextWrapper();
+    log("Editor text wrapper:", wrapper ? summarize(wrapper) : "(none)");
+
+    if (wrapper) {
+      const ce = wrapper.querySelector('[contenteditable="true"]');
+      log("ContentEditable inside wrapper:", ce ? summarize(ce) : "(none)");
+      log("Wrapper innerText:", JSON.stringify(wrapper.innerText.slice(0, 120)));
+    }
+
+    log(
+      "Tip: progress through the manual flow then press Shift+D again at each stage."
+    );
+  };
+
+  const dumpEditorState = () => {
+    log("--- editor dump ---");
+    const wrapper = findEditorTextWrapper();
+    if (!wrapper) {
+      log("No .editor-text-wrapper found — open Edit Sentence first.");
+      return;
+    }
+    log("Wrapper:", summarize(wrapper));
+    const ce = wrapper.querySelector('[contenteditable="true"]');
+    log("CE inside wrapper:", ce ? summarize(ce) : "(none)");
+    const dataText = wrapper.querySelector('[data-text="true"]');
+    log("data-text leaf:", dataText ? summarize(dataText) : "(none)");
+    log("text:", JSON.stringify(wrapper.innerText.slice(0, 200)));
+    const sel = window.getSelection();
+    log(
+      "current selection:",
+      sel && sel.rangeCount
+        ? `range start=${sel.getRangeAt(0).startOffset}, collapsed=${sel.isCollapsed}`
+        : "(none)"
+    );
+  };
+
+  // --- Key handling ---------------------------------------------------------
+
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (isTypingTarget(event.target)) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+
+      if (event.shiftKey && (event.key === "D" || event.key === "d")) {
+        event.preventDefault();
+        dumpDiagnostics();
+        return;
+      }
+      if (event.shiftKey && (event.key === "S" || event.key === "s")) {
+        event.preventDefault();
+        dumpEditorState();
+        return;
+      }
+      if (!event.shiftKey && (event.key === "e" || event.key === "E")) {
+        event.preventDefault();
+        event.stopPropagation();
+        enterEditModeForSelectedWord();
+      }
+    },
+    true
+  );
+
+  log("loaded. E = edit sentence at selected word. Shift+D / Shift+S = diagnostics.");
+})();
