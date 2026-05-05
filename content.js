@@ -498,12 +498,26 @@
         event.preventDefault();
         event.stopPropagation();
         enterEditModeForSelectedWord();
+        return;
+      }
+
+      // N -> toggle Page View / Sentence View
+      if (!event.shiftKey && (event.key === "n" || event.key === "N")) {
+        const toggle = findViewModeToggle();
+        if (!toggle) {
+          warn("View-mode toggle not found.");
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        realClick(toggle);
+        log("Toggled view mode (n).");
       }
     },
     true
   );
 
   log(
-    "loaded. E = edit sentence at selected word. Enter (in sentence editor) = Done. Shift+D / Shift+S = diagnostics."
+    "loaded. E = edit sentence at selected word. N = toggle Page/Sentence View. Enter (in sentence editor) = Done. Shift+D / Shift+S = diagnostics."
   );
 })();
