@@ -1,13 +1,25 @@
 {
   "manifest_version": 3,
   "name": "LingQ Edit-Sentence Shortcut",
-  "version": "0.1.0",
-  "description": "Press E on a LingQ lesson to enter sentence-edit mode with the caret in front of the selected word.",
+  "version": "0.2.0",
+  "description": "Press E on a LingQ lesson to edit the sentence with the caret in front of the selected word.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "lingq-edit-shortcut@local",
+      "strict_min_version": "113.0"
+    }
+  },
+  "permissions": ["declarativeNetRequest"],
+  "declarative_net_request": {
+    "rule_resources": [
+      { "id": "block_sentry_cdn", "enabled": true, "path": "rules.json" }
+    ]
   },
   "content_scripts": [
     {

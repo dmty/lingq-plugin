@@ -1,47 +1,58 @@
 # LingQ Edit-Sentence Shortcut
 
-Tiny Chrome/Brave extension that adds one keyboard shortcut to LingQ's web
-reader:
+Tiny Chrome/Brave/Firefox (Zen) extension that adds keyboard shortcuts to
+LingQ's web reader:
 
-- **E** — switch the lesson into "edit sentence" mode and place the editing
-  caret in front of the currently selected word.
-- **Shift+D** — dump diagnostic info to the DevTools console (helpful when
-  LingQ changes its DOM and the selectors need tweaking).
+- **E** — edit the sentence containing the selected word, caret in front of it.
+  - **New (beta) reader:** opens an "Edit Sentence" modal straight from page or
+    sentence mode. **Enter** saves (the lesson reloads), **Esc** cancels.
+  - **Classic reader:** switches to Sentence View and opens LingQ's inline
+    sentence editor. **Enter** commits it.
+- **Shift+D** / **Shift+S** — dump diagnostics to the DevTools console.
 
-Both shortcuts are ignored while you're typing in a text field.
+Shortcuts are ignored while you're typing in a text field.
 
-## Install (unpacked)
+The extension also blocks LingQ's lazy Sentry SDK download from
+`browser.sentry-cdn.com`. When an ad/DNS blocker answers that request with an
+empty 204, LingQ's Sentry loader treats it as loaded and spins in an infinite
+loop, freezing the tab. A blocked (failed) request avoids that.
+
+## Install
+
+### Chrome / Brave (unpacked)
 
 1. Open `brave://extensions` (or `chrome://extensions`).
 2. Toggle **Developer mode** on.
-3. Click **Load unpacked** and pick this folder
-   (`~/Projects/Experiments/lingq-plugin`).
-4. Open a LingQ lesson, e.g.
-   `https://www.lingq.com/en/learn/ja/web/reader/<lesson-id>`.
-5. Hover/click a word so it's highlighted, then press **E**.
+3. Click **Load unpacked** and pick this folder.
 
-## How it works
+Chrome warns about the unrecognized `browser_specific_settings` key; that's
+the Firefox section and is harmless.
 
-`content.js` listens for keystrokes on the lesson page. On **E** it:
+### Firefox / Zen
 
-1. Finds the currently selected word in the reader (tries several class-name
-   patterns LingQ has used over time — see `SELECTED_WORD_SELECTORS`).
-2. Clicks LingQ's edit-sentence trigger (`EDIT_SENTENCE_SELECTORS`).
-3. Waits for the editor to mount (`EDITOR_SELECTORS`), finds where the word
-   lives in the editor text, and places the caret immediately before it.
-   When the same word appears multiple times in the sentence, it picks the
-   occurrence whose surrounding text most closely matches the original
-   sentence.
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on…** and pick `manifest.json` in this folder.
 
-## Iterating on selectors
+Temporary add-ons are removed on browser restart. To keep it permanently,
+sign it via `web-ext sign` (AMO unlisted) and install the `.xpi`.
 
-If **E** does nothing, open the page's DevTools console (F12), make sure a
-word is selected, and press **Shift+D**. The script will log which
-selectors matched and which didn't. Edit the corresponding `*_SELECTORS`
-array at the top of `content.js`, then click the extension's **Reload**
-button on `brave://extensions` and reload the LingQ tab.
+## How it works (new reader)
+
+The selected word is `span.sentence-item.selected[data-sentence-index]`.
+`content.js` loads `GET /api/v3/{lang}/lessons/{id}/sentences/`, shows that
+sentence's text in a modal, and saves with the same request LingQ's own
+"Edit Sentence Text" dialog sends:
+`POST /api/v3/{lang}/lessons/{id}/sentences/` with
+`{action: "update", index, text, lone: true}` and the `X-CSRFToken` header.
+LingQ only offers its own dialog in sentence mode, hence the plugin's copy.
+
+## Test
+
+`node caret.test.js` checks caret placement for repeated words and markdown.
 
 ## Files
 
-- `manifest.json` — MV3 manifest, scoped to LingQ reader URLs.
-- `content.js` — single content script; no background, no permissions.
+- `manifest.json` — MV3 manifest for Chrome and Firefox.
+- `content.js` — content script.
+- `rules.json` — network rule blocking the Sentry CDN script.
+- `caret.test.js` — caret-placement check.

@@ -1,5 +1,13 @@
 // LingQ Edit-Sentence Shortcut
-// Press E (when not typing) on a LingQ reader page:
+// Press E (when not typing) on a LingQ reader page.
+//
+// New (beta) reader — selected word is span.sentence-item.selected[data-sentence-index]:
+//   Open a sentence-text modal, prefilled from GET /api/v3/{lang}/lessons/{id}/sentences/,
+//   caret before the selected word. Save POSTs the same payload LingQ's own
+//   "Edit Sentence Text" dialog sends, then reloads the lesson. LingQ only offers
+//   that dialog in sentence mode, so we can't reuse theirs from page mode.
+//
+// Classic reader:
 //   1. Note the currently selected word (span.sentence-item.is-selected).
 //   2. If not already in Sentence View, click the "Sentence View" toggle.
 //   3. Click the "Edit Sentence" item in the lesson kebab dropdown
@@ -12,7 +20,38 @@
 //   Shift+D : print general diagnostics about words / triggers / editor.
 //   Shift+S : print info about whatever editor is currently open.
 
-(() => {
+// Index in `text` (sentence markdown) where the selected `word` starts.
+// `before` is the reader text preceding the word in the same sentence; it tells
+// us which occurrence of a repeated word was selected. Whitespace and markdown
+// markers are ignored on both sides since the reader shows neither the same way.
+function caretIndexInMarkdown(text, before, word) {
+  const skip = /[\s*_~]/;
+  const strip = (s) => s.replace(/[\s*_~]+/g, "");
+  const w = strip(word);
+  if (!w) return 0;
+  const b = strip(before);
+  let nth = 0;
+  for (let p = b.indexOf(w); p >= 0; p = b.indexOf(w, p + 1)) nth++;
+
+  const pos = [];
+  let plain = "";
+  for (let i = 0; i < text.length; i++) {
+    if (skip.test(text[i])) continue;
+    plain += text[i];
+    pos.push(i);
+  }
+  let q = -1;
+  for (let k = 0; k <= nth; k++) {
+    q = plain.indexOf(w, q + 1);
+    if (q < 0) break;
+  }
+  if (q < 0) q = plain.indexOf(w);
+  return q < 0 ? 0 : pos[q];
+}
+
+if (typeof module === "object") module.exports = { caretIndexInMarkdown };
+
+typeof document !== "undefined" && (() => {
   "use strict";
 
   const LOG_PREFIX = "[lingq-edit-shortcut]";
@@ -331,9 +370,149 @@
     return false;
   };
 
+  // --- New (beta) reader: sentence-text modal -------------------------------
+
+  const findNewUiSelectedWord = () =>
+    document.querySelector("span.sentence-item.selected[data-sentence-index]");
+
+  const lessonFromUrl = () => {
+    const m = location.pathname.match(/\/learn\/([^/]+)\/web\/reader\/(\d+)/);
+    return m && { lang: m[1], id: m[2] };
+  };
+
+  const csrfToken = () =>
+    document.cookie
+      .split("; ")
+      .find((c) => c.startsWith("csrftoken="))
+      ?.split("=")[1] ?? "";
+
+  // Firefox content-script fetch runs as the extension, without the page's
+  // Origin/Referer, so LingQ's CSRF check rejects it; content.fetch runs as the page.
+  const pageFetch = (url, init = {}) =>
+    typeof content !== "undefined" && typeof content.fetch === "function"
+      ? content.fetch(url, typeof cloneInto === "function" ? cloneInto(init, content) : init)
+      : fetch(url, init);
+
+  // Word text without furigana (<rt>) readings.
+  const baseText = (el) => {
+    const c = el.cloneNode(true);
+    c.querySelectorAll("rt").forEach((r) => r.remove());
+    return c.textContent;
+  };
+
+  const MODAL_HTML = `
+    <style>.lqe-dialog::backdrop{background:rgb(0 0 0 / .5)}</style>
+    <form method="dialog" style="display:flex;flex-direction:column;gap:12px;margin:0">
+      <h2 style="margin:0;font-size:18px;font-weight:600">Edit Sentence</h2>
+      <p style="margin:0;font-size:13px;opacity:.7">Changes are saved for everyone who reads this lesson.</p>
+      <textarea dir="auto" rows="4" aria-label="Sentence text"
+        style="font:inherit;font-size:18px;padding:8px 12px;border:1px solid #8886;border-radius:6px;resize:vertical;background:transparent;color:inherit"></textarea>
+      <p data-err role="alert" hidden style="margin:0;color:#d33;font-size:13px"></p>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" data-cancel style="padding:6px 14px;border-radius:6px;border:1px solid #8886;background:transparent;color:inherit;cursor:pointer">Cancel</button>
+        <button type="submit" style="padding:6px 14px;border-radius:6px;border:0;background:#2b7bd9;color:#fff;cursor:pointer">Save</button>
+      </div>
+    </form>`;
+
+  const openSentenceTextModal = async (wordEl) => {
+    const lesson = lessonFromUrl();
+    if (!lesson) return warn("Could not parse language / lesson id from URL.");
+    const url = `/api/v3/${lesson.lang}/lessons/${lesson.id}/sentences/`;
+    const index = Number(wordEl.dataset.sentenceIndex);
+    const scope = wordEl.closest(".reader-body") || document;
+    const tokens = [...scope.querySelectorAll(`[data-sentence-index="${index}"]`)];
+    const before = tokens.slice(0, tokens.indexOf(wordEl)).map(baseText).join("");
+    const word = baseText(wordEl);
+
+    let sentence;
+    try {
+      const res = await pageFetch(url, { credentials: "same-origin" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = JSON.parse(await res.text());
+      sentence = (Array.isArray(data) ? data : data.results || []).find(
+        (s) => s.index === index
+      );
+    } catch (e) {
+      return warn("Loading sentences failed:", e);
+    }
+    if (!sentence) return warn(`Sentence #${index} not found in lesson.`);
+
+    const dlg = document.createElement("dialog");
+    dlg.className = "lqe-dialog";
+    // LingQ's CSS reset zeroes dialog margins; margin:auto re-centers it.
+    dlg.style.cssText =
+      "margin:auto;width:min(560px,calc(100vw - 32px));padding:20px;border:0;border-radius:12px;" +
+      "color-scheme:light dark;background:Canvas;color:CanvasText;box-shadow:0 10px 40px #0006";
+    dlg.innerHTML = MODAL_HTML;
+    const form = dlg.querySelector("form");
+    const ta = dlg.querySelector("textarea");
+    const err = dlg.querySelector("[data-err]");
+    const buttons = dlg.querySelectorAll("button");
+    ta.value = sentence.text;
+    let busy = false;
+
+    const save = async () => {
+      const text = ta.value.trim();
+      if (!text.replace(/\*\*|__|~~/g, "").trim()) {
+        err.textContent = "Sentence can't be empty.";
+        err.hidden = false;
+        return;
+      }
+      if (text === sentence.text) return dlg.close();
+      busy = true;
+      buttons.forEach((b) => (b.disabled = true));
+      ta.readOnly = true;
+      try {
+        const res = await pageFetch(url, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-CSRFToken": csrfToken() },
+          body: JSON.stringify({ action: "update", index, text, lone: true })
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      } catch (e) {
+        // Keep the dialog (and the user's edit) open so nothing is lost.
+        busy = false;
+        buttons.forEach((b) => (b.disabled = false));
+        ta.readOnly = false;
+        err.textContent = `Save failed (${e.message}). Try again.`;
+        err.hidden = false;
+        return;
+      }
+      log(`Saved sentence #${index}; reloading lesson.`);
+      location.reload();
+    };
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      save();
+    });
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        save();
+      }
+    });
+    dlg.querySelector("[data-cancel]").addEventListener("click", () => {
+      if (!busy) dlg.close();
+    });
+    dlg.addEventListener("cancel", (e) => busy && e.preventDefault());
+    dlg.addEventListener("close", () => dlg.remove());
+
+    document.body.appendChild(dlg);
+    dlg.showModal();
+    const caret = caretIndexInMarkdown(ta.value, before, word);
+    ta.focus();
+    ta.setSelectionRange(caret, caret);
+    log(`Sentence #${index} modal open, caret ${caret} (before "${word}").`);
+  };
+
   // --- Main flow ------------------------------------------------------------
 
   const enterEditModeForSelectedWord = async () => {
+    const newUiWord = findNewUiSelectedWord();
+    if (newUiWord) return openSentenceTextModal(newUiWord);
+
     const wordEl = findSelectedWord();
     if (!wordEl) {
       log(

@@ -1,0 +1,12 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||browser.sentry-cdn.com^",
+      "initiatorDomains": ["lingq.com"],
+      "resourceTypes": ["script"]
+    }
+  }
+]
